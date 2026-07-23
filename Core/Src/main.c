@@ -26,6 +26,8 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "app_task.h"
+#include "drv_tb6612.h"
 
 /* USER CODE END Includes */
 
@@ -100,7 +102,8 @@ int main(void)
   MX_TIM10_Init();
   MX_USART6_UART_Init();
   /* USER CODE BEGIN 2 */
-
+  User_init();
+  app_startMotor();
   /* USER CODE END 2 */
 
   /* Init scheduler */
@@ -174,7 +177,7 @@ void SystemClock_Config(void)
 
 /**
   * @brief  Period elapsed callback in non blocking mode
-  * @note   This function is called  when TIM11 interrupt took place, inside
+  * @note   This function is called  when TIM9 interrupt took place, inside
   * HAL_TIM_IRQHandler(). It makes a direct call to HAL_IncTick() to increment
   * a global variable "uwTick" used as application time base.
   * @param  htim : TIM handle
@@ -183,9 +186,12 @@ void SystemClock_Config(void)
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
   /* USER CODE BEGIN Callback 0 */
-
+  if (htim->Instance == TIM10)
+  {
+    App_Timer100HzISR();
+  }
   /* USER CODE END Callback 0 */
-  if (htim->Instance == TIM11)
+  if (htim->Instance == TIM9)
   {
     HAL_IncTick();
   }

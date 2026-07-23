@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Chassis Remote</title>
+<style>
+  :root {
+    --bg: #1a1a2e;
+    --surface: #16213e;
+    --accent: #e94560;
+    --text: #eee;
+    --muted: #888;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: system-ui, -apple-system, sans-serif;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    min-height: 100vh;
+    padding: 24px 16px;
+    gap: 20px;
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: none;
+  }
+
+  /* ---- connect bar ---- */
+  .top-bar {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+  button {
+    padding: 10px 24px;
+    border: none;
+    border-radius: 8px;
+    font-size: 15px;
+    font-weight: 600;
+    cursor: pointer;
+    background: var(--accent);
+    color: #fff;
+    transition: opacity 0.15s;
+  }
+  button:active { opacity: 0.8; }
+  button:disabled { opacity: 0.4; cursor: default; }
+  .status {
+    font-size: 13px;
+    color: var(--muted);
+    min-width: 100px;
+    text-align: center;
+  }
+  .status.connected { color: #4ecca3; }
+
+  /* ---- joystick ---- */
+  .joystick-label {
+    font-size: 13px;
+    color: var(--muted);
+    letter-spacing: 0.5px;
+    text-transform: uppercase;
+  }
+  .joystick-container {
+    position: relative;
+    width: min(320px, 70vw);
+    height: min(320px, 70vw);
+  }
+  canvas.joystick {
+    width: 100%;
+    height: 100%;
+    border-radius: 50%;
+    background: var(--surface);
+    box-shadow: 0 0 40px rgba(233, 68, 96, 0.15);
+    cursor: grab;
+  }
+  canvas.joystick:active { cursor: grabbing; }
+
+  .joystick-readout {
+    display: flex;
+    gap: 24px;
+    font-size: 14px;
+    color: var(--muted);
+  }
+  .joystick-readout span { color: var(--text); font-weight: 600; }
+
+  /* ---- angular bar ---- */
+  .bar-section {
+    width: min(360px, 80vw);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .bar-label-row {
+    display: flex;
+    justify-content: space-between;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  input[type=range].omega-slider {
+    -webkit-appearance: none;
+    width: 100%;
+    height: 36px;
+    border-radius: 18px;
+    background: linear-gradient(to right, #4ecca3 0%, var(--surface) 50%, var(--accent) 100%);
+    outline: none;
+    cursor: pointer;
+  }
+  input[type=range].omega-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 32px; height: 32px;
+    border-radius: 50%;
+    background: #fff;
+    border: 3px solid var(--accent);
+    cursor: pointer;
+    box-shadow: 0 0 12px rgba(0,0,0,0.4);
+  }
+
+  .stop-hint {
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: -8px;
+  }
+</style>
+</head>
+<body>
+
+<div class="top-bar">
+  <button id="btn-connect" onclick="toggleSerial()">Connect Serial</button>
+  <div class="status" id="status">disconnected</div>
+</div>
+
+<div class="joystick-label">Translation  ▲ forward</div>
+<div class="joystick-container">
+  <canvas class="joystick" id="joystick" width="360" height="360"></canvas>
+</div>
+<div class="joystick-readout">
+  <div>Angle: <span id="r-angle">0</span>°</div>
+  <div>Speed: <span id="r-speed">0</span></div>
+</div>
+
+<div class="bar-section">
+  <div class="bar-label-row">
+    <span>↺ CCW</span>
+    <span>Angular Rate</span>
+    <span>CW ↻</span>
+  </div>
+  <input type="range" class="omega-slider" id="omega-bar"
+         min="-720" max="720" value="0" step="1">
+  <div class="bar-label-row">
+    <span id="r-omega-val">0</span>
+    <span>°/s</span>
+    <span></span>
+  </div>
+</div>
+<div class="stop-hint">Release joystick to centre = stop.  Zero bar = no rotation.</div>
+
+<script>
+/* ==================================================================
+ *  State
+ * ================================================================== */
+let port      = null;
+let writer    = null;
+let sendTimer = null;
+
+/* joystick */
+let joyAngle  = 0;     // 0-360 deg
+let joySpeed  = 0;     // 0-1000
+
+/* omega bar */
+const OMEGA_MAX = 720; // deg/s (same as slider max)
+
+/* canvas */
+const canvas   = document.getElementById('joystick');
+const ctx      = canvas.getContext('2d');
+const W        = canvas.width;
+const H        = canvas.height;
+const CX       = W / 2;
+const CY       = H / 2;
+const R_OUTER  = W / 2 - 8;          // outer ring
+const R_KNOB   = 22;                 // drag knob
+
+let dragging   = false;
+let knobX      = CX;                 // current knob centre
+let knobY      = CY;
+
+/* ==================================================================
+ *  Drawing
+ * ================================================================== */
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+
+  const dx = knobX - CX;
+  const dy = knobY - CY;
+  const dist = Math.sqrt(dx * dx + dy * dy);
+
+  /* outer ring */
+  ctx.beginPath();
+  ctx.arc(CX, CY, R_OUTER, 0, Math.PI * 2);
+  ctx.strokeStyle = '#333';
+  ctx.lineWidth = 3;
+  ctx.stroke();
+
+  /* direction line */
+  if (dist > 2 && joySpeed > 0) {
+    const a = Math.atan2(-dy, dx);  // canvas y-flipped
+    const len = R_OUTER * (joySpeed / 1000);
+    const ex = CX + Math.cos(a) * len;
+    const ey = CY - Math.sin(a) * len;
+    ctx.beginPath();
+    ctx.moveTo(CX, CY);
+    ctx.lineTo(ex, ey);
+    ctx.strokeStyle = 'rgba(233,68,96,0.5)';
+    ctx.lineWidth = 8;
+    ctx.lineCap = 'round';
+    ctx.stroke();
+    ctx.lineCap = 'butt';
+  }
+
+  /* crosshair */
+  ctx.beginPath();
+  ctx.moveTo(CX - 10, CY); ctx.lineTo(CX + 10, CY);
+  ctx.moveTo(CX, CY - 10); ctx.lineTo(CX, CY + 10);
+  ctx.strokeStyle = '#333';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  /* compass marks */
+  ctx.fillStyle = '#555';
+  ctx.font = '11px system-ui';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const marks = [
+    { label: '0°', ang: 0  },
+    { label: '90°', ang: 90 },
+    { label: '180°', ang: 180 },
+    { label: '270°', ang: 270 },
+  ];
+  for (const m of marks) {
+    const rad = m.ang * Math.PI / 180;
+    const lx = CX + Math.cos(rad - Math.PI/2) * (R_OUTER + 16);
+    const ly = CY - Math.sin(rad - Math.PI/2) * (R_OUTER + 16);
+    ctx.fillText(m.label, lx, ly);
+  }
+
+  /* knob */
+  ctx.beginPath();
+  ctx.arc(knobX, knobY, R_KNOB, 0, Math.PI * 2);
+  ctx.fillStyle = dragging ? '#ff6b81' : '#e94560';
+  ctx.fill();
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  /* readouts */
+  document.getElementById('r-angle').textContent = joyAngle;
+  document.getElementById('r-speed').textContent = joySpeed;
+}
+
+/* ==================================================================
+ *  Input helpers
+ * ================================================================== */
+function updateFromKnob(x, y) {
+  const dx = x - CX;
+  const dy = y - CY;
+  let dist = Math.sqrt(dx * dx + dy * dy);
+
+  /* clamp to outer ring */
+  if (dist > R_OUTER) dist = R_OUTER;
+
+  if (dist < 8) {
+    /* dead zone — snap to centre */
+    knobX = CX;
+    knobY = CY;
+    joyAngle = 0;
+    joySpeed = 0;
+  } else {
+    const a = Math.atan2(-dy, dx);          // angle in radians, 0=right
+    let deg = ((a * 180 / Math.PI) + 90);   // convert: 0=up, CW increasing
+    if (deg < 0) deg += 360;
+
+    knobX = CX + Math.cos(a) * dist;
+    knobY = CY - Math.sin(a) * dist;
+    joyAngle = Math.round(deg);
+    joySpeed = Math.round((dist / R_OUTER) * 1000);
+  }
+  draw();
+}
+
+function setKnobCentre() {
+  knobX = CX;
+  knobY = CY;
+  joyAngle = 0;
+  joySpeed = 0;
+  draw();
+}
+
+/* ==================================================================
+ *  Event listeners — joystick
+ * ================================================================== */
+function getCanvasXY(e) {
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = W / rect.width;
+  const scaleY = H / rect.height;
+  let cx, cy;
+  if (e.touches) {
+    cx = (e.touches[0].clientX - rect.left) * scaleX;
+    cy = (e.touches[0].clientY - rect.top)  * scaleY;
+  } else {
+    cx = (e.clientX - rect.left) * scaleX;
+    cy = (e.clientY - rect.top)  * scaleY;
+  }
+  return { x: cx, y: cy };
+}
+
+canvas.addEventListener('mousedown', e => {
+  e.preventDefault();
+  dragging = true;
+  const { x, y } = getCanvasXY(e);
+  updateFromKnob(x, y);
+});
+
+canvas.addEventListener('mousemove', e => {
+  if (!dragging) return;
+  const { x, y } = getCanvasXY(e);
+  updateFromKnob(x, y);
+});
+
+canvas.addEventListener('mouseup', () => {
+  if (dragging) {
+    dragging = false;
+    setKnobCentre();
+  }
+});
+
+canvas.addEventListener('mouseleave', () => {
+  if (dragging) {
+    dragging = false;
+    setKnobCentre();
+  }
+});
+
+canvas.addEventListener('touchstart', e => {
+  e.preventDefault();
+  dragging = true;
+  const { x, y } = getCanvasXY(e);
+  updateFromKnob(x, y);
+});
+
+canvas.addEventListener('touchmove', e => {
+  e.preventDefault();
+  if (!dragging) return;
+  const { x, y } = getCanvasXY(e);
+  updateFromKnob(x, y);
+});
+
+canvas.addEventListener('touchend', e => {
+  e.preventDefault();
+  if (dragging) {
+    dragging = false;
+    setKnobCentre();
+  }
+});
+
+/* ==================================================================
+ *  Omega bar
+ * ================================================================== */
+const omegaBar = document.getElementById('omega-bar');
+omegaBar.addEventListener('input', () => {
+  document.getElementById('r-omega-val').textContent = omegaBar.value;
+});
+
+/* ==================================================================
+ *  Binary packet  [0xAA  angle_lo  angle_hi  speed_lo  speed_hi
+ *                  omega_lo  omega_hi  xor_cksum]
+ * ================================================================== */
+function encodePacket(angle, speed, omega) {
+  const buf = new Uint8Array(8);
+  buf[0] = 0xAA;
+  buf[1] =  angle        & 0xFF;
+  buf[2] = (angle >> 8)  & 0xFF;
+  buf[3] =  speed        & 0xFF;
+  buf[4] = (speed >> 8)  & 0xFF;
+  buf[5] =  omega        & 0xFF;
+  buf[6] = (omega >> 8)  & 0xFF;
+
+  /* XOR checksum over bytes 0-6 */
+  let ck = 0;
+  for (let i = 0; i < 7; i++) ck ^= buf[i];
+  buf[7] = ck;
+  return buf;
+}
+
+/* ==================================================================
+ *  Serial
+ * ================================================================== */
+async function toggleSerial() {
+  const btn = document.getElementById('btn-connect');
+  const st  = document.getElementById('status');
+
+  if (port) {
+    /* disconnect */
+    stopSending();
+    try { await writer.close(); } catch (_) {}
+    try { await port.close(); } catch (_) {}
+    port = null;
+    writer = null;
+    btn.textContent = 'Connect Serial';
+    st.textContent = 'disconnected';
+    st.className = 'status';
+    return;
+  }
+
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 115200 });
+
+    writer = port.writable.getWriter();
+
+    btn.textContent = 'Disconnect';
+    st.textContent = 'connected';
+    st.className = 'status connected';
+
+    startSending();
+  } catch (err) {
+    if (err.name !== 'AbortError') {
+      st.textContent = 'error: ' + err.message;
+    }
+    port = null;
+    writer = null;
+  }
+}
+
+function startSending() {
+  if (sendTimer) return;
+  sendTimer = setInterval(sendFrame, 20);  /* 50 Hz */
+}
+
+function stopSending() {
+  if (sendTimer) {
+    clearInterval(sendTimer);
+    sendTimer = null;
+  }
+}
+
+function sendFrame() {
+  if (!writer) return;
+
+  const omega = parseInt(omegaBar.value, 10);
+  const pkt = encodePacket(joyAngle, joySpeed, omega);
+
+  try {
+    writer.write(pkt);
+  } catch (_) {
+    /* port disconnected — clean up next toggle */
+  }
+}
+
+/* Web Serial API availability */
+if (!('serial' in navigator)) {
+  document.getElementById('btn-connect').disabled = true;
+  document.getElementById('status').textContent =
+    'Web Serial unavailable (use Chrome/Edge)';
+}
+
+/* initial draw */
+draw();
+document.getElementById('r-omega-val').textContent = omegaBar.value;
+</script>
+</body>
+</html>
